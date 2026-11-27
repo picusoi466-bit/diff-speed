@@ -12,8 +12,13 @@
 //     (index j = (k + d) / 2), with -1 for a diagonal no path reached. A cell reads its two candidates from
 //     V[d - 1], applies make.fun's tie-break (the deletion when the deletion's and the insertion's post-move
 //     positions are equal), then follows the snake of equal lines. No path objects, no linked lists.
+//     The inner loop is split: the two edge cells (one candidate each) are handled apart from the interior
+//     cells (both candidates, validity as a fix-up on the rare invalid case), and each row entry is loaded
+//     once (carried into the next cell). The tie-break compares the post-move positions, which is the same
+//     value either way on a tie, so the V table is unchanged.
 //   - The edit script is rebuilt by walking the stored V arrays back from the first depth that reaches both
-//     ends, applying the same candidate rule at every step, so the script is the forward search's own.
+//     ends, applying the same candidate rule at every step, so the script is the forward search's own. It is
+//     filled from the end of one preallocated buffer instead of a reversed growable array.
 //   - The patch is built in one pass, pushing op and line as separate pieces (no per-line string concat).
 //
 // Correctness first: every rule of the reference is mirrored, including the deletion-preferred tie-break, the
@@ -85,49 +90,82 @@ function myersOps(A, B) {
     const prev = V[d - 1];
     const cur = new Int32Array(d + 1);
     let done = false;
-    for (let j = 0; j <= d; j++) {
-      const k = 2 * j - d;
-      // The deletion candidate (diagonal k - 1 at depth d - 1) and the insertion candidate (k + 1).
-      let delValid = false;
-      let insValid = false;
-      let xd = -1;
-      let xi = -1;
-      if (j > 0) {
-        const v = prev[j - 1];
-        if (v !== -1 && v < N) {
-          delValid = true;
-          xd = v;
+    // Interior cells (1 <= j <= d - 1) have both candidates; the edge cells have one each. Each row
+    // entry is loaded once (prev[j] is carried into the next cell). Validity is a fix-up on the rare
+    // invalid case instead of a branch per candidate; the tie-break picks the larger post-move x, which
+    // is the same value either way on a tie, so the V table (and the backtrack) is unchanged.
+    let vjm1 = prev[0];
+    // j = 0: insertion only.
+    {
+      let xv = -1;
+      const vi = vjm1;
+      if (vi !== -1 && vi - 1 + d < M) xv = vi;
+      if (xv !== -1) {
+        let xx = xv;
+        let yy = xv + d;
+        while (xx < N && yy < M && A[xx] === B[yy]) {
+          xx++;
+          yy++;
+        }
+        cur[0] = xx;
+        if (xx === N && yy === M) {
+          D = d;
+          KD = -d;
+          done = true;
+        }
+      } else {
+        cur[0] = -1;
+      }
+    }
+    if (!done) {
+      let j = 1;
+      for (; j < d; j++) {
+        const k = 2 * j - d;
+        const vj = prev[j];
+        let delX = -1;
+        let insX = -1;
+        if (vjm1 !== -1 && vjm1 < N) delX = vjm1 + 1;
+        if (vj !== -1 && vj - 1 - k < M) insX = vj;
+        vjm1 = vj;
+        if (delX === -1 && insX === -1) {
+          cur[j] = -1;
+          continue;
+        }
+        const xv = delX > insX ? delX : insX;
+        let xx = xv;
+        let yy = xv - k;
+        while (xx < N && yy < M && A[xx] === B[yy]) {
+          xx++;
+          yy++;
+        }
+        cur[j] = xx;
+        if (xx === N && yy === M) {
+          D = d;
+          KD = k;
+          done = true;
+          break;
         }
       }
-      if (j < d) {
-        const v = prev[j];
-        if (v !== -1 && v - 1 - k < M) {
-          insValid = true;
-          xi = v;
+      // j = d: deletion only.
+      if (!done) {
+        let xv = -1;
+        if (vjm1 !== -1 && vjm1 < N) xv = vjm1 + 1;
+        if (xv !== -1) {
+          let xx = xv;
+          let yy = xv - d;
+          while (xx < N && yy < M && A[xx] === B[yy]) {
+            xx++;
+            yy++;
+          }
+          cur[d] = xx;
+          if (xx === N && yy === M) {
+            D = d;
+            KD = d;
+            done = true;
+          }
+        } else {
+          cur[d] = -1;
         }
-      }
-      if (!delValid && !insValid) {
-        cur[j] = -1;
-        continue;
-      }
-      // make.fun's tie-break: the candidate further into the old text, the deletion when both reach one
-      // point. byDeletion is the deletion's old position after its move, byInsertion the insertion's.
-      const byDel = delValid ? xd : -2;
-      const byIns = insValid ? xi - 1 : -2;
-      let xv = byDel >= byIns ? xd + 1 : xi;
-      // The snake: every run of lines equal in both, as far as it goes.
-      let xx = xv;
-      let yy = xv - k;
-      while (xx < N && yy < M && A[xx] === B[yy]) {
-        xx++;
-        yy++;
-      }
-      cur[j] = xx;
-      if (xx === N && yy === M) {
-        D = d;
-        KD = k;
-        done = true;
-        break;
       }
     }
     V.push(cur);
@@ -136,8 +174,10 @@ function myersOps(A, B) {
   if (D === -1) throw new Error('diff: the search ended without reaching both ends');
 
   // Walk back from (D, KD), applying the same candidate rule at every step, so the script is the forward
-  // search's own. Collected backwards (the snake after each move, then the move), then reversed.
-  const rev = [];
+  // search's own. Filled from the end of a preallocated buffer: each step writes its snake of keeps, then
+  // its move.
+  const buf = new Int8Array(N + M);
+  let w = N + M;
   let d = D;
   let j = (KD + D) / 2;
   x = V[D][j];
@@ -167,8 +207,8 @@ function myersOps(A, B) {
     const isDel = byDel >= byIns;
     const xMove = isDel ? xd + 1 : xi;
     const snake = x - xMove;
-    for (let t = 0; t < snake; t++) rev.push(KEEP);
-    rev.push(isDel ? DELETE : INSERT);
+    for (let t = 0; t < snake; t++) buf[--w] = KEEP;
+    buf[--w] = isDel ? DELETE : INSERT;
     if (isDel) {
       j -= 1;
       x = xd;
@@ -178,9 +218,8 @@ function myersOps(A, B) {
     d--;
   }
   // Depth 0: the opening snake.
-  for (let t = 0; t < x; t++) rev.push(KEEP);
-  rev.reverse();
-  return Int8Array.from(rev);
+  for (let t = 0; t < x; t++) buf[--w] = KEEP;
+  return buf.subarray(w);
 }
 
 /** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
